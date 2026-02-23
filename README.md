@@ -22,22 +22,33 @@ https://github.com/user-attachments/assets/99a9b449-f7b0-4db0-8f97-2ce5a5f5639d
 ## ⚙️ Get started
 ### Installation
 ```bash
-# clone the repo
+# 1. clone the repo
 git clone https://github.com/fudan-zvg/ref-gaussian.git --recursive
 cd ref-gaussian
-# create conda environment
-conda create -n ref-gaussian python=3.8
+
+# 2. create and activate conda environment
+conda create -n ref-gaussian python=3.8 -y
 conda activate ref-gaussian
 
-# install pytorch (e.g. cuda 11.7)
-pip install torch==2.0.0 torchvision==0.15.0 torchaudio==2.0.0
-# install submodules
+# 3. Install the Hermetic Build Tools & CUDA Toolkit (The Fixes)
+conda install -c conda-forge "gcc_linux-64=11" "gxx_linux-64=11" "sysroot_linux-64" ninja -y
+conda install -c nvidia cuda-toolkit=11.7 -y
+
+# 4. Force the Environment Variables
+export CUDA_HOME=$CONDA_PREFIX
+export PATH=$CONDA_PREFIX/bin:$PATH
+export CUDACXX=$CONDA_PREFIX/bin/nvcc
+
+# 5. install pytorch (Explicitly forcing CUDA 11.7 wheels)
+pip install torch==2.0.0 torchvision==0.15.0 torchaudio==2.0.0 --index-url https://download.pytorch.org/whl/cu117
+
+# 6. install submodules (Now with the proper compiler and headers!)
 pip install submodules/cubemapencoder
 pip install submodules/diff-surfel-rasterization
 pip install submodules/simple-knn
 pip install submodules/raytracing
 
-# install other denpendencies
+# 7. install other dependencies
 pip install -r requirements.txt
 ```
 
