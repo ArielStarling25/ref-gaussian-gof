@@ -22,33 +22,40 @@ https://github.com/user-attachments/assets/99a9b449-f7b0-4db0-8f97-2ce5a5f5639d
 ## ⚙️ Get started
 ### Installation
 ```bash
-# 1. clone the repo
-git clone https://github.com/fudan-zvg/ref-gaussian.git --recursive
+# Clone the repo
+git clone https://github.com/ArielStarling25/ref-gaussian-gof.git --recursive
 cd ref-gaussian
 
-# 2. create and activate conda environment
+# We use GCC-10 natively to avoid C++ standard library clashes with CUDA 11.7
+sudo apt-get update
+sudo apt-get install gcc-10 g++-10 build-essential -y
+
+# Create and activate conda environment
 conda create -n ref-gaussian python=3.8 -y
 conda activate ref-gaussian
 
-# 3. Install the Hermetic Build Tools & CUDA Toolkit (The Fixes)
-conda install -c conda-forge "gcc_linux-64=11" "gxx_linux-64=11" "sysroot_linux-64" ninja -y
-conda install -c nvidia cuda-toolkit=11.7 -y
+# Install the Hermetic Build Tools & CUDA Toolkit (The Fixes)
+conda install -c conda-forge ninja eigen -y
+conda install -c nvidia cuda-toolkit=11.7 cuda-nvcc=11.7 -y
 
-# 4. Force the Environment Variables
+# Force the Environment Variables
+export CC=gcc-10
+export CXX=g++-10
 export CUDA_HOME=$CONDA_PREFIX
 export PATH=$CONDA_PREFIX/bin:$PATH
 export CUDACXX=$CONDA_PREFIX/bin/nvcc
+export CPATH=$CONDA_PREFIX/include/eigen3:$CPATH
 
-# 5. install pytorch (Explicitly forcing CUDA 11.7 wheels)
+# Install pytorch (Explicitly forcing CUDA 11.7 wheels)
 pip install torch==2.0.0 torchvision==0.15.0 torchaudio==2.0.0 --index-url https://download.pytorch.org/whl/cu117
 
-# 6. install submodules (Now with the proper compiler and headers!)
+# Install submodules (Now with the proper compiler and headers!)
 pip install submodules/cubemapencoder
 pip install submodules/diff-surfel-rasterization
 pip install submodules/simple-knn
 pip install submodules/raytracing
 
-# 7. install other dependencies
+# Install other dependencies
 pip install -r requirements.txt
 ```
 
