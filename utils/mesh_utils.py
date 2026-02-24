@@ -277,6 +277,139 @@ class GaussianExtractor(object):
         _, rgbs = compute_unbounded_tsdf(torch.tensor(np.asarray(mesh.vertices)).float().cuda(), inv_contraction=None, voxel_size=voxel_size, return_rgb=True)
         mesh.vertex_colors = o3d.utility.Vector3dVector(rgbs.cpu().numpy())
         return mesh
+    
+    @torch.no_grad()
+    def extract_mesh_marching_tetrahedra_binary(self, voxel_size=0.004, n_binary_steps=8, filter_mesh=True, texture_mesh=True):
+        """
+        Adapt GOF's Marching Tetrahedra with Binary Search to ref-gaussian
+        Uses multi-view depth maps as the SDF oracle for the binary search
+        Requires tetranerf (cpp.triangulate) and marching_tetrahedra to be installed in the environment
+        """
+        import trimesh
+        from tetranerf.utils.extension import cpp
+        from utils.tetmesh import marching_tetrahedra
+        from datetime import datetime
+        
+        print("Starting Marching Tetrahedra with Binary Search extraction...")
+
+        # 1. Generate Base Points for Tetrahedralization
+        # In standard 3DGS, we use the Gaussian centers. We add a bounding box grid
+        # to ensure the tetrahedralization bounds the entire scene properly.
+        gaussian_points = self.gaussians.get_xyz
+        
+        # Create a sparse background grid based on the estimated bounding sphere
+        grid_res = 32
+        x = torch.linspace(-self.radius, self.radius, grid_res, device="cuda")
+        y, z = x.clone(), x.clone()
+        grid_x, grid_y, grid_z = torch.meshgrid(x, y, z, indexing='ij')
+        grid_points = torch.stack([grid_x, grid_y, grid_z], dim=-1).reshape(-1, 3) + self.center
+        
+        points = torch.cat([gaussian_points, grid_points], dim=0)
+        
+        # Estimate scale for filtering later
+        gaussian_scales = torch.exp(self.gaussians._scaling).max(dim=-1)[0]
+        grid_scales = torch.ones(grid_points.shape[0], device="cuda") * (self.radius * 2 / grid_res)
+        points_scale = torch.cat([gaussian_scales, grid_scales], dim=0)
+
+        # 2. Triangulate Points into Tetrahedra Cells
+        print("Triangulating points...")
+        cells = cpp.triangulate(points.cpu())
+        
+        # 3. Define the SDF Oracle (The Bridge)
+        # Replaces GOF's evaluate_alpha with ref-gaussian's multi-view depth projection
+        def evaluate_sdf_and_color(eval_points):
+            tsdfs = torch.ones_like(eval_points[:, 0]) * 10.0 # Default positive SDF (outside)
+            rgbs = torch.zeros((eval_points.shape[0], 3), device="cuda")
+            weights = torch.zeros_like(eval_points[:, 0])
+            
+            sdf_trunc = 5 * voxel_size
+            
+            for i, cam in enumerate(self.viewpoint_stack):
+                new_points = torch.cat([eval_points, torch.ones_like(eval_points[...,:1])], dim=-1) @ cam.full_proj_transform
+                z = new_points[..., -1:]
+                pix_coords = (new_points[..., :2] / new_points[..., -1:])
+                mask_proj = ((pix_coords > -1.) & (pix_coords < 1.) & (z > 0)).all(dim=-1)
+                
+                sampled_depth = torch.nn.functional.grid_sample(self.depthmaps[i].cuda()[None], pix_coords[None, None], mode='bilinear', padding_mode='border', align_corners=True).reshape(-1, 1)
+                sampled_rgb = torch.nn.functional.grid_sample(self.rgbmaps[i].cuda()[None], pix_coords[None, None], mode='bilinear', padding_mode='border', align_corners=True).reshape(3,-1).T
+                
+                sdf = (sampled_depth - z).flatten()
+                
+                # Filter valid projections within truncation region
+                valid_mask = mask_proj & (sdf > -sdf_trunc)
+                
+                sdf_clamped = torch.clamp(sdf / sdf_trunc, min=-1.0, max=1.0)[valid_mask]
+                
+                w = torch.ones_like(sdf_clamped) # Simplified weighting, can use depth variance
+                wp = weights[valid_mask] + w
+                
+                tsdfs[valid_mask] = (tsdfs[valid_mask] * weights[valid_mask] + sdf_clamped * w) / wp
+                rgbs[valid_mask] = (rgbs[valid_mask] * weights[valid_mask, None] + sampled_rgb[valid_mask] * w[:, None]) / wp[:, None]
+                weights[valid_mask] = wp
+                
+            return tsdfs.unsqueeze(-1), rgbs
+
+        # 4. Initial Marching Tetrahedra
+        print("Evaluating initial SDF...")
+        sdf, _ = evaluate_sdf_and_color(points)
+        
+        vertices = points.cuda()[None]
+        tets = cells.cuda().long()
+        
+        torch.cuda.empty_cache()
+        verts_list, scale_list, faces_list, _ = marching_tetrahedra(vertices, tets, sdf[None], points_scale[None])
+        torch.cuda.empty_cache()
+
+        end_points, end_sdf = verts_list[0]
+        end_scales = scale_list[0]
+        faces = faces_list[0].cpu().numpy()
+        
+        left_points = end_points[:, 0, :]
+        right_points = end_points[:, 1, :]
+        left_sdf = end_sdf[:, 0, :]
+        right_sdf = end_sdf[:, 1, :]
+        
+        left_scale = end_scales[:, 0, 0]
+        right_scale = end_scales[:, 1, 0]
+        distance = torch.norm(left_points - right_points, dim=-1)
+        scale_threshold = left_scale + right_scale
+
+        # 5. The Binary Search Refinement
+        for step in range(n_binary_steps):
+            print(f"Binary search refinement step {step+1}/{n_binary_steps}")
+            mid_points = (left_points + right_points) / 2.0
+            mid_sdf, _ = evaluate_sdf_and_color(mid_points)
+            
+            # Find where the zero-crossing is still active
+            ind_low = ((mid_sdf < 0) & (left_sdf < 0)) | ((mid_sdf > 0) & (left_sdf > 0))
+            
+            # Update bounds
+            left_sdf[ind_low] = mid_sdf[ind_low]
+            right_sdf[~ind_low] = mid_sdf[~ind_low]
+            left_points[ind_low.flatten()] = mid_points[ind_low.flatten()]
+            right_points[~ind_low.flatten()] = mid_points[~ind_low.flatten()]
+
+        # 6. Finalize Mesh
+        final_points = (left_points + right_points) / 2.0
+        
+        if texture_mesh:
+            print("Extracting vertex colors...")
+            _, final_colors = evaluate_sdf_and_color(final_points)
+            vertex_colors = (final_colors.cpu().numpy() * 255).astype(np.uint8)
+        else:
+            vertex_colors = None
+
+        mesh = trimesh.Trimesh(vertices=final_points.cpu().numpy(), faces=faces, vertex_colors=vertex_colors, process=False)
+
+        if filter_mesh:
+            print("Filtering mesh based on Gaussian scales...")
+            mask = (distance <= scale_threshold).cpu().numpy()
+            face_mask = mask[faces].all(axis=1)
+            mesh.update_vertices(mask)
+            mesh.update_faces(face_mask)
+
+        print("Mesh extraction complete.")
+        return mesh
 
     @torch.no_grad()
     def export_image(self, path):

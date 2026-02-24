@@ -607,6 +607,7 @@ def render_volume(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.T
 
     return results
 
+# From GOF
 def gof_render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, kernel_size: float, scaling_modifier = 1.0, override_color = None, subpixel_offset=None):
     """
     Render the scene. 
@@ -706,6 +707,7 @@ def gof_render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tens
             "visibility_filter" : radii > 0,
             "radii": radii}
 
+# From GOF
 def integrate(points3D, viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, kernel_size: float, scaling_modifier = 1.0, override_color = None, subpixel_offset=None):
     """
     integrate Gaussians to the points, we also render the image for visual comparison. 

@@ -13,7 +13,9 @@ from utils.graphics_utils import BasicPointCloud, init_predefined_omega
 from utils.general_utils import strip_symmetric, build_scaling_rotation, safe_normalize, flip_align_view
 from utils.refl_utils import sample_camera_rays, get_env_rayd1, get_env_rayd2
 import raytracing
-
+from typing import List
+from scene.cameras import Camera
+from einops import einsum
 
 def get_env_direction1(H, W):
     gy, gx = torch.meshgrid(torch.linspace(0.0 + 1.0 / H, 1.0 - 1.0 / H, H, device='cuda'), 
@@ -42,6 +44,69 @@ def get_env_direction2(H, W):
     ), dim=-1)
     return env_directions
 
+# @torch.no_grad()
+# def get_frustum_mask(points: torch.Tensor, cameras: List[Camera], near: float = 0.02, far: float = 1e6, batch_size: int = 16):
+#     H, W = cameras[0].image_height, cameras[0].image_width
+#     N = points.shape[0]
+#     device = points.device
+    
+#     # Init a mask of all false (size N) on GPU
+#     # this mask is progressively updated as we check batches of cameras
+#     final_mask = torch.zeros(N, dtype=torch.bool, device=device)
+
+#     # prepare homogeneous points once (N, 4), as this doesn't change per camera
+#     ones = torch.ones_like(points[:, 0]).unsqueeze(-1)
+#     homo_points = torch.cat([points, ones], dim=-1)
+
+#     # iterate over cameras in small batches to save memory
+#     for i in range(0, len(cameras), batch_size):
+#         chunk_cameras = cameras[i : i + batch_size]
+#         intrinsics = torch.stack(
+#             [
+#                 torch.Tensor(
+#                     [[cam.focal_x, 0, W / 2],
+#                      [0, cam.focal_y, H / 2],
+#                      [0, 0, 1]]
+#                 ) for cam in chunk_cameras
+#             ], 
+#             dim=0
+#         ).to(device)
+
+#         view_matrices = torch.stack(
+#             [cam.world_view_transform for cam in chunk_cameras], dim=0
+#         ).transpose(1, 2)
+
+#         # resultant shape is (batch_size, N, 3) instead of (all_cameras, N, 3)
+#         view_points = einsum(view_matrices, homo_points, "n_view b c, N c -> n_view N b")
+#         view_points = view_points[:, :, :3]
+
+#         uv_points = einsum(intrinsics, view_points, "n_view b c, n_view N c -> n_view N b")
+
+#         z = uv_points[:, :, -1:]
+#         # Add epsilon to avoid div by zero errors
+#         uv_points = uv_points[:, :, :2] / (z + 1e-8)
+#         u, v = uv_points[:, :, 0], uv_points[:, :, 1]
+
+#         # Apply near-far culling
+#         depth = view_points[:, :, -1]
+#         cull_near_fars = (depth >= near) & (depth <= far)
+
+#         # Apply frustum mask logic for this batch
+#         # visible if (Depth OK) AND (Inside Screen Bounds)
+#         batch_mask = (cull_near_fars & (u >= 0) & (u <= W-1) & (v >= 0) & (v <= H-1))
+
+#         # Check if points are visible in ANY camera within this current batch
+#         batch_any_visible = torch.any(batch_mask, dim=0)
+
+#         # final mask step VV
+ 
+#         # A point is valid if it was visible in previous batches OR it is visible in this batch
+#         final_mask |= batch_any_visible
+        
+#         # delete temporary tensors to free VRAM for the next iteration
+#         del view_points, uv_points, z, u, v, depth, cull_near_fars, batch_mask, intrinsics, view_matrices
+#         # torch.cuda.empty_cache() 
+#     return final_mask
 
 class GaussianModel:
     def setup_functions(self):
@@ -213,6 +278,14 @@ class GaussianModel:
     def get_diffuse_color(self): 
         return self.color_activation(self._diffuse_color)
     
+    @property
+    def get_scaling_with_3D_filter(self):
+        scales = self.get_scaling
+        
+        scales = torch.square(scales) + torch.square(self.filter_3D)
+        scales = torch.sqrt(scales)
+        return scales
+    
 
     def get_normal(self, scaling_modifier, dir_pp_normalized, return_delta=False): 
         splat2world = self.get_covariance(scaling_modifier)
@@ -287,6 +360,56 @@ class GaussianModel:
     def oneupSHdegree(self):
         if self.active_sh_degree < self.max_sh_degree:
             self.active_sh_degree += 1
+
+    @torch.no_grad()
+    def compute_3D_filter(self, cameras):
+        print("Computing 3D filter")
+        #TODO consider focal length and image width
+        xyz = self.get_xyz
+        distance = torch.ones((xyz.shape[0]), device=xyz.device) * 100000.0
+        valid_points = torch.zeros((xyz.shape[0]), device=xyz.device, dtype=torch.bool)
+        
+        # we should use the focal length of the highest resolution camera
+        focal_length = 0.
+        for camera in cameras:
+
+            # transform points to camera space
+            R = torch.tensor(camera.R, device=xyz.device, dtype=torch.float32)
+            T = torch.tensor(camera.T, device=xyz.device, dtype=torch.float32)
+             # R is stored transposed due to 'glm' in CUDA code so we don't neet transopse here
+            xyz_cam = xyz @ R + T[None, :]
+            
+            xyz_to_cam = torch.norm(xyz_cam, dim=1)
+            
+            # project to screen space
+            valid_depth = xyz_cam[:, 2] > 0.2 # TODO remove hard coded value
+            
+            x, y, z = xyz_cam[:, 0], xyz_cam[:, 1], xyz_cam[:, 2]
+            z = torch.clamp(z, min=0.001)
+            
+            x = x / z * camera.focal_x + camera.image_width / 2.0
+            y = y / z * camera.focal_y + camera.image_height / 2.0
+            
+            # in_screen = torch.logical_and(torch.logical_and(x >= 0, x < camera.image_width), torch.logical_and(y >= 0, y < camera.image_height))
+            
+            # use similar tangent space filtering as in the paper
+            in_screen = torch.logical_and(torch.logical_and(x >= -0.15 * camera.image_width, x <= camera.image_width * 1.15), torch.logical_and(y >= -0.15 * camera.image_height, y <= 1.15 * camera.image_height))
+            
+        
+            valid = torch.logical_and(valid_depth, in_screen)
+            
+            # distance[valid] = torch.min(distance[valid], xyz_to_cam[valid])
+            distance[valid] = torch.min(distance[valid], z[valid])
+            valid_points = torch.logical_or(valid_points, valid)
+            if focal_length < camera.focal_x:
+                focal_length = camera.focal_x
+        
+        distance[~valid_points] = distance[valid_points].max()
+        
+        #TODO remove hard coded value
+        #TODO box to gaussian transform
+        filter_3D = distance / focal_length * (0.2 ** 0.5)
+        self.filter_3D = filter_3D[..., None]
 
     def create_from_pcd(self, pcd : BasicPointCloud, spatial_lr_scale : float, args):
         self.spatial_lr_scale = spatial_lr_scale
@@ -445,6 +568,8 @@ class GaussianModel:
         opacities = self._opacity.detach().cpu().numpy()
         scale = self._scaling.detach().cpu().numpy()
         rotation = self._rotation.detach().cpu().numpy()
+
+        # filter_3D = self.filter_3D.detach().cpu().numpy()
 
         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
 
@@ -614,6 +739,9 @@ class GaussianModel:
                         np.asarray(plydata.elements[0]["z"])),  axis=1)
         # # 
         opacities = np.asarray(plydata.elements[0]["opacity"])[..., np.newaxis]
+
+        # filter_3D = np.asarray(plydata.elements[0]["filter_3D"])[..., np.newaxis]
+
         refl_strength = np.asarray(plydata.elements[0]["refl_strength"])[..., np.newaxis] # #
 
         ori_color = np.stack((np.asarray(plydata.elements[0]['ori_color_0']),
@@ -720,6 +848,7 @@ class GaussianModel:
         self._opacity = nn.Parameter(torch.tensor(opacities, dtype=torch.float, device="cuda").requires_grad_(True))
         self._scaling = nn.Parameter(torch.tensor(scales, dtype=torch.float, device="cuda").requires_grad_(True))
         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
+        # self.filter_3D = torch.tensor(filter_3D, dtype=torch.float, device="cuda")
 
     def replace_tensor_to_optimizer(self, tensor, name):
         optimizable_tensors = {}
@@ -939,6 +1068,40 @@ class GaussianModel:
         self.prune_points(prune_mask)
 
         torch.cuda.empty_cache()
+
+    # @torch.no_grad()
+    # def get_tetra_points(self, views: List[Camera], near: float = 0.02, far: float = 1e6):
+    #     import trimesh
+    #     M = trimesh.creation.box()
+    #     M.vertices *= 2
+        
+    #     rots = build_rotation(self._rotation)
+    #     xyz = self.get_xyz
+    #     scale = self.get_scaling_with_3D_filter * 3.0 # TODO test
+    #     # filter points with small opacity for bicycle scene
+    #     # opacity = self.get_opacity_with_3D_filter
+    #     # mask = (opacity > 0.1).squeeze(-1)
+    #     # xyz = xyz[mask]
+    #     # scale = scale[mask]
+    #     # rots = rots[mask]
+        
+    #     vertices = M.vertices.T    
+    #     vertices = torch.from_numpy(vertices).float().cuda().unsqueeze(0).repeat(xyz.shape[0], 1, 1)
+    #     # scale vertices first
+    #     vertices = vertices * scale.unsqueeze(-1)
+    #     vertices = torch.bmm(rots, vertices).squeeze(-1) + xyz.unsqueeze(-1)
+    #     vertices = vertices.permute(0, 2, 1).reshape(-1, 3).contiguous()
+    #     # concat center points
+    #     vertices = torch.cat([vertices, xyz], dim=0)
+        
+    #     # scale is not a good solution but use it for now
+    #     scale = scale.max(dim=-1, keepdim=True)[0]
+    #     scale_corner = scale.repeat(1, 8).reshape(-1, 1)
+    #     vertices_scale = torch.cat([scale_corner, scale], dim=0)
+        
+    #     # Mask out vertices outside of context views
+    #     vertex_mask = get_frustum_mask(vertices, views, near, far)
+    #     return vertices[vertex_mask], vertices_scale[vertex_mask]
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter], dim=-1, keepdim=True)  # #
