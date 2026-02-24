@@ -3,6 +3,7 @@ scipy
 setuptools
 scikit-image 
 plyfile
+GPUtil
 backend==0.2.4.1
 dearpygui==1.11.1
 imageio==2.35.1

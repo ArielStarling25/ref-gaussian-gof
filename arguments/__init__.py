@@ -55,6 +55,7 @@ class ModelParams(ParamGroup):
         self.sh_degree = 3
         self._resolution = -1
         self._white_background = False
+        self._kernel_size = 0.0
         self.render_items = ['RGB', 'Alpha', 'Normal', 'Depth', 'Edge', 'Curvature']
         
         # Paths

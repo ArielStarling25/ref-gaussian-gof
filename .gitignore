@@ -14,5 +14,6 @@ eval
 **/tmp
 snapshot_bw.dump
 train_sh
+exp_Custom
 submodules/simple-knn/simple_knn.egg-info/
 submodules/cubemapencoder/cubemapencoder.egg-info/
