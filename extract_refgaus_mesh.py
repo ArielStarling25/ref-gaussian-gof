@@ -5,11 +5,7 @@ import open3d as o3d
 from argparse import ArgumentParser
 import copy
 
-# ref-gaussian specific imports
 from arguments import ModelParams, PipelineParams, get_combined_args
-# from gaussian_renderer import GaussianModel
-# Note: Import your specific render function here. The training script uses select_render_method/render_initial. 
-# For standard extraction, the default render is usually sufficient.
 from gaussian_renderer import render_initial as render 
 from scene import Scene, GaussianModel
 from utils.mesh_utils import GaussianExtractor
@@ -54,6 +50,34 @@ def post_process_mesh(mesh, cluster_to_keep=1000):
     print(f"Num vertices post: {len(mesh_0.vertices)}")
     return mesh_0
 
+def extract_ply(dataset: ModelParams, pipe: PipelineParams, args):
+    # Initialize Gaussians
+    print(f"Loading model from {dataset.model_path}, iteration {args.iteration}")
+    gaussians = GaussianModel(dataset.sh_degree)
+    print("Loaded Gaussian Model")
+    scene = Scene(dataset, gaussians, load_iteration=args.iteration, shuffle=False)
+    print("Loaded Gaussian Scene")
+
+    bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
+    
+    # Initialize the Extractor
+    gaussExtractor = GaussianExtractor(gaussians, render, pipe, bg_color=bg_color) 
+    
+    # Reconstruct radiance fields (generate depth/rgb maps for the training cameras)
+    print("Reconstructing radiance fields from cameras...")
+    train_cameras = scene.getTrainCameras()
+    gaussExtractor.reconstruction(train_cameras)
+
+    output_dir = os.path.join(dataset.model_path, "exported_ply")
+    os.makedirs(output_dir, exist_ok=True)
+    
+    ply_path = os.path.join(output_dir, f'gaussians_iter_{args.iteration:06d}_{get_current_timestamp()}.ply')
+    print(f"Saving mesh to {ply_path}")
+    
+    mesh = gaussExtractor.export_splats_ply(ply_path)
+        
+    print("Extraction complete!")
+
 def extract_mesh(dataset: ModelParams, pipe: PipelineParams, args):
     # Initialize Gaussians
     print(f"Loading model from {dataset.model_path}, iteration {args.iteration}")
@@ -94,16 +118,23 @@ def extract_mesh(dataset: ModelParams, pipe: PipelineParams, args):
                 depth_trunc=depth_trunc
             )
         
-    # 3. Post-process to remove floaters
-    mesh = post_process_mesh(mesh, cluster_to_keep=args.num_cluster)
+    # Post-process to remove floaters
+    if not args.marching_tetra_override:
+        mesh = post_process_mesh(mesh, cluster_to_keep=args.num_cluster)
     
-    # 4. Save the final mesh
-    output_dir = os.path.join(dataset.model_path, "meshes")
+    # Save the final mesh
+    output_dir = os.path.join(dataset.model_path, "exported_meshes")
     os.makedirs(output_dir, exist_ok=True)
     
     ply_path = os.path.join(output_dir, f'mesh_iter_{args.iteration:06d}_{get_current_timestamp()}.ply')
     print(f"Saving mesh to {ply_path}")
-    o3d.io.write_triangle_mesh(ply_path, mesh)
+    # o3d.io.write_triangle_mesh(ply_path, mesh)
+    if args.marching_tetra_override:
+        # 'mesh' is a trimesh.Trimesh object here
+        mesh.export(ply_path)
+    else:
+        # 'mesh' is an open3d.geometry.TriangleMesh object here
+        o3d.io.write_triangle_mesh(ply_path, mesh)
     print("Extraction complete!")
 
 if __name__ == "__main__":
@@ -124,9 +155,13 @@ if __name__ == "__main__":
     parser.add_argument("--num_cluster", default=1000, type=int, help="Number of connected clusters to keep during post-processing")
     parser.add_argument("--texture_mesh", action="store_true", help="Enables texturing of the mesh for marching tetrahedral mode")
     parser.add_argument("--marching_tetra_override", action="store_true", help="Overrides others to use marching tetrahedral mesh extraction")
+    parser.add_argument("--gaussian_ply_only", action="store_true", help="Overrides others to extract the raw gaussian ply only")
     
     args = get_combined_args(parser)
     
-    # Execute extraction
-    with torch.no_grad():
-        extract_mesh(model.extract(args), pipeline.extract(args), args)
+    if args.gaussian_ply_only:
+        with torch.no_grad():
+            extract_ply(model.extract(args), pipeline.extract(args), args)
+    else:
+        with torch.no_grad():
+            extract_mesh(model.extract(args), pipeline.extract(args), args)

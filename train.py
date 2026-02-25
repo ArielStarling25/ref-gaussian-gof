@@ -102,7 +102,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         gaussians.update_learning_rate(iteration)
 
-
         # Increase SH levels every 1000 iterations
         if iteration > opt.feature_rest_from_iter and iteration % 1000 == 0:
             gaussians.oneupSHdegree()
@@ -114,7 +113,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         # Control the indirect stage
         if iteration == opt.indirect_from_iter + 1:
             opt.indirect = 1
-
 
         if iteration == (opt.volume_render_until_iter + 1) and opt.volume_render_until_iter > opt.init_until_iter:
             reset_gaussian_para(gaussians, opt)
@@ -132,7 +130,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if not viewpoint_stack:
             viewpoint_stack = scene.getTrainCameras().copy()
         viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack) - 1))
-
 
         # Set render
         render = select_render_method(iteration, opt, initial_stage)
@@ -262,13 +259,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         iteration += 1
 
-
-
-
-
-
-
-
 # ============================================================
 # Utils for training
 
@@ -284,7 +274,6 @@ def select_render_method(iteration, opt, initial_stage):
 
     return render
 
-
 def set_gaussian_para(gaussians, opt, vol=False):
     gaussians.enlarge_scale = opt.enlarge_scale
     gaussians.rough_msk_thr = opt.rough_msk_thr 
@@ -298,9 +287,6 @@ def reset_gaussian_para(gaussians, opt):
     gaussians.reset_roughness(opt.init_roughness_value)
     gaussians.refl_msk_thr = opt.refl_msk_thr
     gaussians.rough_msk_thr = opt.rough_msk_thr
-
-
-
 
 def save_training_vis(viewpoint_cam, gaussians, background, render_fn, pipe, opt, iteration, initial_stage):
     with torch.no_grad():

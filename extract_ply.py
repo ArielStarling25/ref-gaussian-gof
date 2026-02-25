@@ -20,24 +20,19 @@ from gaussian_renderer import GaussianModel
 from datetime import datetime
 
 def get_current_timestamp():
-    return datetime.now().strftime("%Y%m%d_%H%M%S")
+    return datetime.now().strftime("%d%m%y_%H%M%S")
 
 def extract_ply(dataset: ModelParams, iteration: int):
     with torch.no_grad():
         gaussians = GaussianModel(dataset.sh_degree)
-        
-        # Loading the scene automatically populates 'gaussians' with the checkpoint data
         scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
-        
-        # Define the output directory and filename
         export_dir = os.path.join(dataset.model_path, "exported_models")
         makedirs(export_dir, exist_ok=True)
-        
         output_path = os.path.join(export_dir, f"gaussians_iter_{scene.loaded_iter}_{get_current_timestamp()}.ply")
         
         # Export the Gaussians using the standard 3DGS save method
         print(f"Exporting 3D Gaussians to: {output_path}...")
-        gaussians.save_ply(output_path)
+        gaussians.save_vanilla_ply(output_path)
         print("Extraction complete. This .ply file is ready for standard 3DGS viewers.")
 
 if __name__ == "__main__":

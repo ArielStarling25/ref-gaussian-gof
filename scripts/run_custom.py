@@ -17,6 +17,7 @@ training_list = [
     os.path.join("refnerf", "helmet"),
     os.path.join("refnerf", "teapot"),
     ]
+# training_list = [os.path.join("refnerf", "coffee_gof")]
 
 # split = "TrainingSet"
 scenes = training_list
@@ -55,10 +56,10 @@ def train_scene(gpu, scene, factor=None):
     # if not dry_run:
     #     os.system(cmd)
 
-    # cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 extract_ply.py -m {os.path.join(output_dir, scene)}"
-    # print(cmd)
-    # if not dry_run:
-    #     os.system(cmd)
+    cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 extract_refgaus_mesh.py --white_background --model_path {os.path.join(output_dir, scene)} --iteration {set_iterations} --gaussian_ply_only"
+    print(cmd)
+    if not dry_run:
+        os.system(cmd)
 
     # ## fusion
     # cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 extract_mesh.py -m {os.path.join(output_dir, scene)} --iteration {set_iterations} --texture_mesh"
@@ -66,10 +67,10 @@ def train_scene(gpu, scene, factor=None):
     # if not dry_run:
     #     os.system(cmd)
 
-    cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 extract_refgaus_mesh.py --white_background --model_path {os.path.join(output_dir, scene)} --iteration {set_iterations}"
-    print(cmd)
-    if not dry_run:
-        os.system(cmd)
+    # cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 extract_refgaus_mesh.py --white_background --model_path {os.path.join(output_dir, scene)} --iteration {set_iterations} --marching_tetra_override --texture_mesh"
+    # print(cmd)
+    # if not dry_run:
+    #     os.system(cmd)
 
     # #tsdf fusion
     # cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 extract_mesh_tsdf.py -m {os.path.join(output_dir, scene)} --iteration {set_iterations}"
@@ -83,13 +84,10 @@ def train_scene(gpu, scene, factor=None):
     #     os.system(cmd)
     
     # evaluation
-    # You need to install open3d==0.9 for evaluation
-    # Main issue with TNT is that it takes up way too much memory to store
-    #cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 eval_tnt/run.py --dataset-dir eval_tnt/TrainingSet/{scene} --traj-path TNT_GOF/TrainingSet/{scene}/{scene}_COLMAP_SfM.log --ply-path {output_dir}/{scene}/test/ours_{set_iterations}/fusion/mesh_binary_search_7.ply"
-    cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 eval.py --white_background --save_images --model_path {os.path.join(output_dir, scene)}"
-    print(cmd)
-    if not dry_run:
-        os.system(cmd)
+    # cmd = f"OMP_NUM_THREADS=6 CUDA_VISIBLE_DEVICES={gpu} python3 eval.py --white_background --save_images --model_path {os.path.join(output_dir, scene)}"
+    # print(cmd)
+    # if not dry_run:
+    #     os.system(cmd)
 
     return True
 

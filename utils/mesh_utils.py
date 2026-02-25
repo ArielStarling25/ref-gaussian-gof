@@ -279,6 +279,56 @@ class GaussianExtractor(object):
         return mesh
     
     @torch.no_grad()
+    def export_splats_ply(self, path):
+        """
+        Exports the raw 3D Gaussian splats into a standard .ply format
+        """
+        from plyfile import PlyData, PlyElement
+        import os
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        print(f"Exporting standard 3D Gaussian splats to {path}...")
+
+        # Extract the core geometric and visual parameters
+        xyz = self.gaussians.get_xyz.detach().cpu().numpy()
+        
+        # Standard viewers expect a normal field, usually initialized to zero
+        normals = np.zeros_like(xyz) 
+
+        # Extract and flatten Spherical Harmonics (DC and Rest)
+        f_dc = self.gaussians._features_dc.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu().numpy()
+        f_rest = self.gaussians._features_rest.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu().numpy()
+
+        # Extract Opacity, Scale, and Rotation directly from the optimized parameters
+        opacities = self.gaussians._opacity.detach().cpu().numpy()
+        scale = self.gaussians._scaling.detach().cpu().numpy()
+        rotation = self.gaussians._rotation.detach().cpu().numpy()
+
+        # Construct the strict standard attribute list
+        # Deviating from this exact naming convention will break standard viewers
+        l = ['x', 'y', 'z', 'nx', 'ny', 'nz']
+        for i in range(f_dc.shape[1]):
+            l.append(f'f_dc_{i}')
+        for i in range(f_rest.shape[1]):
+            l.append(f'f_rest_{i}')
+        l.append('opacity')
+        for i in range(scale.shape[1]):
+            l.append(f'scale_{i}')
+        for i in range(rotation.shape[1]):
+            l.append(f'rot_{i}')
+
+        # Build the structured numpy array
+        dtype_full = [(attribute, 'f4') for attribute in l]
+        elements = np.empty(xyz.shape[0], dtype=dtype_full)
+
+        # Concatenate all attributes into a single block
+        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1)
+        elements[:] = list(map(tuple, attributes))
+        el = PlyElement.describe(elements, 'vertex')
+        PlyData([el], text=False).write(path)
+        print("Splat export complete!")
+    
+    @torch.no_grad()
     def extract_mesh_marching_tetrahedra_binary(self, voxel_size=0.004, n_binary_steps=8, filter_mesh=True, texture_mesh=True):
         """
         Adapt GOF's Marching Tetrahedra with Binary Search to ref-gaussian
@@ -315,39 +365,150 @@ class GaussianExtractor(object):
         print("Triangulating points...")
         cells = cpp.triangulate(points.cpu())
         
-        # 3. Define the SDF Oracle (The Bridge)
-        # Replaces GOF's evaluate_alpha with ref-gaussian's multi-view depth projection
+        # # 3. Define the SDF Oracle (The Bridge)
+        # # Replaces GOF's evaluate_alpha with ref-gaussian's multi-view depth projection
+        # def evaluate_sdf_and_color(eval_points):
+        #     tsdfs = torch.ones_like(eval_points[:, 0]) * 10.0 # Default positive SDF (outside)
+        #     rgbs = torch.zeros((eval_points.shape[0], 3), device="cuda")
+        #     weights = torch.zeros_like(eval_points[:, 0])
+            
+        #     sdf_trunc = 5 * voxel_size
+            
+        #     for i, cam in enumerate(self.viewpoint_stack):
+        #         new_points = torch.cat([eval_points, torch.ones_like(eval_points[...,:1])], dim=-1) @ cam.full_proj_transform
+        #         z = new_points[..., -1:]
+        #         pix_coords = (new_points[..., :2] / new_points[..., -1:])
+        #         mask_proj = ((pix_coords > -1.) & (pix_coords < 1.) & (z > 0)).all(dim=-1)
+                
+        #         sampled_depth = torch.nn.functional.grid_sample(self.depthmaps[i].cuda()[None], pix_coords[None, None], mode='bilinear', padding_mode='border', align_corners=True).reshape(-1, 1)
+        #         sampled_rgb = torch.nn.functional.grid_sample(self.rgbmaps[i].cuda()[None], pix_coords[None, None], mode='bilinear', padding_mode='border', align_corners=True).reshape(3,-1).T
+                
+        #         sdf = (sampled_depth - z).flatten()
+                
+        #         # Filter valid projections within truncation region
+        #         valid_mask = mask_proj & (sdf > -sdf_trunc)
+                
+        #         sdf_clamped = torch.clamp(sdf / sdf_trunc, min=-1.0, max=1.0)[valid_mask]
+                
+        #         w = torch.ones_like(sdf_clamped) # Simplified weighting, can use depth variance
+        #         wp = weights[valid_mask] + w
+                
+        #         tsdfs[valid_mask] = (tsdfs[valid_mask] * weights[valid_mask] + sdf_clamped * w) / wp
+        #         rgbs[valid_mask] = (rgbs[valid_mask] * weights[valid_mask, None] + sampled_rgb[valid_mask] * w[:, None]) / wp[:, None]
+        #         weights[valid_mask] = wp
+                
+        #     return tsdfs.unsqueeze(-1), rgbs
+
+        # The Volumetric Density & Color Oracle
+        print("Preparing Gaussian Covariances and Colors for Volumetric Evaluation...")
+        
+        # Extract and format Gaussian parameters
+        xyz = self.gaussians.get_xyz.detach()
+        opacity = self.gaussians.get_opacity.detach().flatten()
+        
+        # Filter out visually insignificant Gaussians to speed up math
+        mask = opacity > 0.05
+        xyz = xyz[mask]
+        opacity = opacity[mask]
+        scales = self.gaussians.get_scaling.detach()[mask]
+        rotations = self.gaussians.get_rotation.detach()[mask]
+        
+        # Extract base colors (Spherical Harmonics DC component)
+        # Standard SH2RGB constant: 0.28209479177387814
+        SH2RGB = 0.28209479177387814
+        sh_dc = self.gaussians._features_dc.detach()[mask].squeeze(1)
+        # Convert SH DC to RGB and clamp to valid 0.0 - 1.0 range
+        base_colors = torch.clamp(sh_dc * SH2RGB + 0.5, 0.0, 1.0) 
+
+        # Handle 2D Gaussian Splatting (flat disks)
+        if scales.shape[1] == 2:
+            thickness = torch.ones((scales.shape[0], 1), device="cuda") * 0.01
+            scales_3d = torch.cat([scales, thickness], dim=1)
+        else:
+            scales_3d = scales
+
+        # 2. Compute Inverse Covariance Matrices (Sigma^-1)
+        r = rotations[:, 0]
+        x = rotations[:, 1]
+        y = rotations[:, 2]
+        z = rotations[:, 3]
+        
+        R = torch.zeros((xyz.shape[0], 3, 3), device="cuda")
+        R[:, 0, 0] = 1 - 2 * (y*y + z*z)
+        R[:, 0, 1] = 2 * (x*y - r*z)
+        R[:, 0, 2] = 2 * (x*z + r*y)
+        R[:, 1, 0] = 2 * (x*y + r*z)
+        R[:, 1, 1] = 1 - 2 * (x*x + z*z)
+        R[:, 1, 2] = 2 * (y*z - r*x)
+        R[:, 2, 0] = 2 * (x*z - r*y)
+        R[:, 2, 1] = 2 * (y*z + r*x)
+        R[:, 2, 2] = 1 - 2 * (x*x + y*y)
+        
+        inv_S = torch.zeros((xyz.shape[0], 3, 3), device="cuda")
+        inv_S[:, 0, 0] = 1.0 / (scales_3d[:, 0] ** 2 + 1e-7)
+        inv_S[:, 1, 1] = 1.0 / (scales_3d[:, 1] ** 2 + 1e-7)
+        inv_S[:, 2, 2] = 1.0 / (scales_3d[:, 2] ** 2 + 1e-7)
+        
+        inv_cov = torch.bmm(torch.bmm(R, inv_S), R.transpose(1, 2))
+        
         def evaluate_sdf_and_color(eval_points):
-            tsdfs = torch.ones_like(eval_points[:, 0]) * 10.0 # Default positive SDF (outside)
-            rgbs = torch.zeros((eval_points.shape[0], 3), device="cuda")
-            weights = torch.zeros_like(eval_points[:, 0])
+            """
+            Evaluates the 3D volumetric density and weighted color of the Gaussians.
+            """
+            density_threshold = 0.5 
+            num_points = eval_points.shape[0]
+            M_gaussians = xyz.shape[0]
             
-            sdf_trunc = 5 * voxel_size
+            total_density = torch.zeros(num_points, device="cuda")
+            total_colors = torch.zeros((num_points, 3), device="cuda")
             
-            for i, cam in enumerate(self.viewpoint_stack):
-                new_points = torch.cat([eval_points, torch.ones_like(eval_points[...,:1])], dim=-1) @ cam.full_proj_transform
-                z = new_points[..., -1:]
-                pix_coords = (new_points[..., :2] / new_points[..., -1:])
-                mask_proj = ((pix_coords > -1.) & (pix_coords < 1.) & (z > 0)).all(dim=-1)
+            # Dual Chunking to prevent OOM
+            chunk_size_pts = 1000  
+            chunk_size_gaussians = 50000 
+            
+            for i in range(0, num_points, chunk_size_pts):
+                end_pts = min(i + chunk_size_pts, num_points)
+                pts_chunk = eval_points[i:end_pts] 
                 
-                sampled_depth = torch.nn.functional.grid_sample(self.depthmaps[i].cuda()[None], pix_coords[None, None], mode='bilinear', padding_mode='border', align_corners=True).reshape(-1, 1)
-                sampled_rgb = torch.nn.functional.grid_sample(self.rgbmaps[i].cuda()[None], pix_coords[None, None], mode='bilinear', padding_mode='border', align_corners=True).reshape(3,-1).T
+                density_accumulator = torch.zeros(pts_chunk.shape[0], device="cuda")
+                color_accumulator = torch.zeros((pts_chunk.shape[0], 3), device="cuda")
                 
-                sdf = (sampled_depth - z).flatten()
+                for j in range(0, M_gaussians, chunk_size_gaussians):
+                    end_g = min(j + chunk_size_gaussians, M_gaussians)
+                    
+                    xyz_g = xyz[j:end_g]                 
+                    inv_cov_g = inv_cov[j:end_g]         
+                    opacity_g = opacity[j:end_g]         
+                    colors_g = base_colors[j:end_g]      # (G_chunk, 3)
+                    
+                    # Distance calculation
+                    delta = pts_chunk.unsqueeze(1) - xyz_g.unsqueeze(0) 
+                    left = torch.matmul(delta.unsqueeze(-2), inv_cov_g.unsqueeze(0)) 
+                    dist_sq = torch.matmul(left, delta.unsqueeze(-1)).squeeze(-1).squeeze(-1) 
+                    
+                    # Density calculation (P_chunk, G_chunk)
+                    gauss_density = opacity_g.unsqueeze(0) * torch.exp(-0.5 * dist_sq)
+                    
+                    # Accumulate density
+                    density_accumulator += torch.sum(gauss_density, dim=1)
+                    
+                    # Accumulate Color: Matrix multiplication of density weights and base colors
+                    # (P_chunk, G_chunk) @ (G_chunk, 3) -> (P_chunk, 3)
+                    color_accumulator += torch.matmul(gauss_density, colors_g)
                 
-                # Filter valid projections within truncation region
-                valid_mask = mask_proj & (sdf > -sdf_trunc)
+                # Assign values for this point chunk
+                total_density[i:end_pts] = density_accumulator
                 
-                sdf_clamped = torch.clamp(sdf / sdf_trunc, min=-1.0, max=1.0)[valid_mask]
+                # Normalize the accumulated color by the total density to get the weighted average
+                # Added 1e-7 to prevent division by zero in empty space
+                total_colors[i:end_pts] = color_accumulator / (density_accumulator.unsqueeze(-1) + 1e-7)
                 
-                w = torch.ones_like(sdf_clamped) # Simplified weighting, can use depth variance
-                wp = weights[valid_mask] + w
-                
-                tsdfs[valid_mask] = (tsdfs[valid_mask] * weights[valid_mask] + sdf_clamped * w) / wp
-                rgbs[valid_mask] = (rgbs[valid_mask] * weights[valid_mask, None] + sampled_rgb[valid_mask] * w[:, None]) / wp[:, None]
-                weights[valid_mask] = wp
-                
-            return tsdfs.unsqueeze(-1), rgbs
+                torch.cuda.empty_cache()
+            
+            # Convert density to SDF
+            sdf = density_threshold - total_density 
+            
+            return sdf.unsqueeze(-1), total_colors
 
         # 4. Initial Marching Tetrahedra
         print("Evaluating initial SDF...")
@@ -357,6 +518,7 @@ class GaussianExtractor(object):
         tets = cells.cuda().long()
         
         torch.cuda.empty_cache()
+        print("Starting Marching Tetrahedra")
         verts_list, scale_list, faces_list, _ = marching_tetrahedra(vertices, tets, sdf[None], points_scale[None])
         torch.cuda.empty_cache()
 
@@ -374,7 +536,7 @@ class GaussianExtractor(object):
         distance = torch.norm(left_points - right_points, dim=-1)
         scale_threshold = left_scale + right_scale
 
-        # 5. The Binary Search Refinement
+        # The Binary Search Refinement
         for step in range(n_binary_steps):
             print(f"Binary search refinement step {step+1}/{n_binary_steps}")
             mid_points = (left_points + right_points) / 2.0

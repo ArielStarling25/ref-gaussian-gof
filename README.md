@@ -40,7 +40,6 @@ conda activate ref-gaussian
 conda install -c nvidia/label/cuda-11.7.1 cuda-toolkit -y
 conda install -c conda-forge cmake gmp cgal ninja eigen -y
 
-# Force the Environment Variables
 export CC=gcc-10
 export CXX=g++-10
 export CUDA_HOME=$CONDA_PREFIX
